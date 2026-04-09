@@ -1,0 +1,433 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>윌리스 고리 및 MCA 혈류 시뮬레이션</title>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body { font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, 'Helvetica Neue', 'Segoe UI', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', sans-serif; background-color: #f8fafc; }
+        
+        /* 혈류 애니메이션 (고리 내부 순환용) */
+        .flow-loop {
+            stroke-dasharray: 8 12;
+            animation: flowAnimation 2s linear infinite;
+        }
+        
+        /* 혈류 애니메이션 (MCA 방출용 - 밖으로 나가며 흩어짐) */
+        .flow-outward {
+            stroke-dasharray: 8 16;
+            animation: flowOutwardAnimation 1.5s linear infinite;
+        }
+
+        @keyframes flowAnimation {
+            from { stroke-dashoffset: 40; }
+            to { stroke-dashoffset: 0; }
+        }
+
+        @keyframes flowOutwardAnimation {
+            from { stroke-dashoffset: 48; opacity: 1; }
+            to { stroke-dashoffset: 0; opacity: 0.2; }
+        }
+
+        .fade-in { animation: fadeIn 0.4s ease-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+        
+        .pulse-node { animation: pulseNode 2s infinite; }
+        @keyframes pulseNode {
+            0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(234, 179, 8, 0.7); }
+            70% { transform: scale(1.1); box-shadow: 0 0 0 10px rgba(234, 179, 8, 0); }
+            100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(234, 179, 8, 0); }
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const Icon = ({ name, size = 24, className = "" }) => {
+            const svgRef = React.useRef(null);
+            React.useEffect(() => {
+                if (svgRef.current) {
+                    lucide.createIcons({
+                        icons: { [name]: lucide.icons[name] },
+                        nameAttr: 'data-lucide',
+                        attrs: { class: className, width: size, height: size }
+                    });
+                }
+            }, [name, className, size]);
+            return <i ref={svgRef} data-lucide={name}></i>;
+        };
+
+        const QuizQuestion = ({ question, options, correctAnswerIndex, explanation, id }) => {
+            const [selectedOption, setSelectedOption] = React.useState(null);
+            const [showExplanation, setShowExplanation] = React.useState(false);
+
+            const handleOptionClick = (index) => {
+                setSelectedOption(index);
+                setShowExplanation(true);
+            };
+
+            const isCorrect = selectedOption === correctAnswerIndex;
+
+            return (
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-6 fade-in">
+                    <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-start gap-2">
+                        <span className="bg-indigo-100 text-indigo-800 text-sm font-black px-2.5 py-0.5 rounded mt-0.5">Q{id}</span>
+                        {question}
+                    </h3>
+                    <div className="space-y-2 mb-4">
+                        {options.map((option, index) => (
+                            <button
+                                key={index}
+                                onClick={() => handleOptionClick(index)}
+                                disabled={showExplanation}
+                                className={`w-full text-left p-3 rounded-lg border-2 transition-all ${
+                                    showExplanation
+                                        ? index === correctAnswerIndex
+                                            ? 'bg-green-50 border-green-500 text-green-800 font-bold'
+                                            : index === selectedOption
+                                                ? 'bg-red-50 border-red-500 text-red-800'
+                                                : 'bg-slate-50 border-slate-200 text-slate-500'
+                                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-indigo-300'
+                                }`}
+                            >
+                                <span className="font-bold mr-2">{index + 1}.</span> {option}
+                            </button>
+                        ))}
+                    </div>
+                    {showExplanation && (
+                        <div className={`p-4 rounded-xl border-l-4 fade-in ${isCorrect ? 'bg-green-50 border-green-500' : 'bg-red-50 border-red-500'}`}>
+                            <h4 className={`font-bold mb-2 flex items-center gap-2 ${isCorrect ? 'text-green-800' : 'text-red-800'}`}>
+                                <Icon name={isCorrect ? "check-circle" : "x-circle"} size={20} />
+                                {isCorrect ? '정답입니다!' : '오답입니다.'}
+                            </h4>
+                            <p className="text-slate-700 text-sm leading-relaxed">
+                                <strong>해설:</strong> {explanation}
+                            </p>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+
+        const App = () => {
+            const [activeNode, setActiveNode] = React.useState('MCA');
+            const [isFlowing, setIsFlowing] = React.useState(true);
+            const [isQuizOpen, setIsQuizOpen] = React.useState(false);
+
+            const data = {
+                MCA: {
+                    id: 'MCA',
+                    name: '중간대뇌동맥 (MCA)',
+                    role: '고리 이탈 (말단 관류)',
+                    desc: '뇌동맥고리에서 혈류를 공급받아 대뇌겉질(Cerebral cortex)로 빠져나가는 "일방통행 도로"입니다. 피가 고리로 다시 돌아오지 않기 때문에 순환망(Circle)의 구성 요소가 아닙니다.',
+                    clinical: '가장 흔한 뇌경색 발생 부위. 반대쪽 상지(팔)와 얼굴의 심한 마비 및 언어장애(좌뇌 병변 시) 유발.',
+                    color: 'text-red-600', bg: 'bg-red-50', border: 'border-red-500', stroke: '#ef4444'
+                },
+                ICA: {
+                    id: 'ICA',
+                    name: '속목동맥 (ICA)',
+                    role: '주요 혈류 공급원 (기둥)',
+                    desc: '목을 타고 올라와 뇌동맥고리의 앞쪽 순환계를 담당하는 메인 파이프입니다. 이 혈관의 끝점(Terminus)에서 ACA와 MCA로 갈라집니다.',
+                    clinical: '폐색 시 곁순환(Acom 등)이 실패하면, MCA와 ACA 영역 모두에 거대한 경색(TACI)을 유발하는 치명적인 부위입니다.',
+                    color: 'text-slate-800', bg: 'bg-slate-100', border: 'border-slate-500', stroke: '#334155'
+                },
+                ACA: {
+                    id: 'ACA',
+                    name: '앞대뇌동맥 (ACA)',
+                    role: '고리 구성 (앞쪽 뼈대)',
+                    desc: 'ICA에서 안쪽으로 분지되어 대뇌반구 안쪽 면으로 주행합니다. 양측 ACA는 Acom을 통해 서로 연결되어 닫힌 고리를 형성합니다.',
+                    clinical: '반대쪽 하지(다리)에 상지보다 심한 운동 및 감각 마비를 유발합니다.',
+                    color: 'text-blue-600', bg: 'bg-blue-50', border: 'border-blue-500', stroke: '#3b82f6'
+                },
+                ACOM: {
+                    id: 'ACOM',
+                    name: '앞교통동맥 (Acom)',
+                    role: '고리 구성 (앞쪽 연결 다리)',
+                    desc: '좌우 앞대뇌동맥(ACA)을 연결하는 짧은 혈관입니다. 한쪽 ICA가 막혔을 때 반대쪽 피를 끌어오는 핵심 곁순환(Collateral) 통로입니다.',
+                    clinical: '뇌동맥류(Aneurysm)가 가장 흔하게 발생하는 부위 중 하나로, 파열 시 거미막밑출혈(SAH)을 유발합니다.',
+                    color: 'text-indigo-600', bg: 'bg-indigo-50', border: 'border-indigo-500', stroke: '#6366f1'
+                },
+                PCOM: {
+                    id: 'PCOM',
+                    name: '뒤교통동맥 (Pcom)',
+                    role: '고리 구성 (앞-뒤 연결 다리)',
+                    desc: 'ICA와 PCA를 연결하여 뇌의 앞순환계(경동맥계)와 뒤순환계(척추바닥동맥계)를 이어주는 결정적인 순환 통로입니다.',
+                    clinical: '태아형(Fetal variant) 변이가 흔하며, 눈돌림신경(CN 3) 마비를 동반한 동맥류 파열이 자주 발생합니다.',
+                    color: 'text-purple-600', bg: 'bg-purple-50', border: 'border-purple-500', stroke: '#a855f7'
+                },
+                PCA: {
+                    id: 'PCA',
+                    name: '뒤대뇌동맥 (PCA)',
+                    role: '고리 구성 (뒤쪽 뼈대)',
+                    desc: '뇌바닥동맥(Basilar a.)에서 갈라져 나와 뒤통수엽(Occipital lobe)으로 향하며 뇌동맥고리의 뒷부분을 완성합니다.',
+                    clinical: '시각겉질을 손상시켜 반맹(Hemianopia)을 유발하거나, 시상(Thalamus) 손상으로 인한 시상통 증후군을 유발할 수 있습니다.',
+                    color: 'text-teal-600', bg: 'bg-teal-50', border: 'border-teal-500', stroke: '#14b8a6'
+                }
+            };
+
+            const active = data[activeNode];
+
+            // SVG Path Definition
+            const paths = {
+                ACOM: "M 170 100 L 230 100",
+                ACA_L: "M 150 160 L 170 100",
+                ACA_R: "M 250 160 L 230 100",
+                ICA_L: "M 150 200 L 150 160",
+                ICA_R: "M 250 200 L 250 160",
+                MCA_L: "M 150 160 Q 100 150 50 140",
+                MCA_R: "M 250 160 Q 300 150 350 140",
+                PCOM_L: "M 150 160 L 170 240",
+                PCOM_R: "M 250 160 L 230 240",
+                PCA_L: "M 170 240 L 200 280",
+                PCA_R: "M 230 240 L 200 280",
+                BASILAR: "M 200 280 L 200 330"
+            };
+
+            const quizQuestions = [
+                {
+                    id: 1,
+                    question: "다음 중 대뇌의 혈액 공급 및 뇌동맥고리(Cerebral arterial circle)의 혈역학적 특성에 대한 설명으로 가장 옳은 것은?",
+                    options: [
+                        "중간대뇌동맥(MCA)은 속목동맥(ICA)에서 분지되어 뇌동맥고리의 가쪽 순환망을 완성한다.",
+                        "앞교통동맥(Acom)은 좌우 척추동맥(Vertebral a.)의 혈류를 연결하는 주요 곁순환 통로이다.",
+                        "중간대뇌동맥(MCA)은 뇌겉질에 혈액을 공급한 뒤 정맥으로 빠져나가는 끝가지(Terminal branch)이므로, 폐색 시 뇌동맥고리를 통한 곁순환 보상을 직접적으로 받기 어렵다.",
+                        "뒤교통동맥(Pcom)이 폐색되면 반대쪽 대뇌반구에 심각한 운동 마비가 즉시 발생한다.",
+                        "앞대뇌동맥(ACA)은 주로 대뇌반구의 가쪽 면에 혈액을 공급하여 상지와 얼굴의 운동을 담당한다."
+                    ],
+                    correctAnswerIndex: 2,
+                    explanation: "중간대뇌동맥(MCA)은 순환(Circulation) 구조가 아닌 관류(Perfusion) 후 배출되는 끝가지이므로 뇌동맥고리에 속하지 않습니다. 따라서 MCA 자체가 막히면 다른 혈관에서 피를 끌어올 수 없어 치명적인 뇌경색(상지/안면 마비 등)이 발생합니다. ① MCA는 고리에 속하지 않습니다. ② Acom은 앞대뇌동맥(ACA)을 연결합니다. ⑤ ACA는 대뇌반구 안쪽 면(하지 지배)에 공급합니다."
+                },
+                {
+                    id: 2,
+                    question: "우측 속목동맥(Right ICA) 본줄기가 동맥경화로 인해 서서히 좁아져 완전히 폐색(Occlusion)되었다. 그러나 다행히 환자에게 심각한 신경학적 편마비 결손이 즉시 나타나지 않았다. 이 과정에서 좌측 대뇌반구의 혈류를 우측으로 이동시켜 허혈성 손상을 방어한 핵심 '곁순환(Collateral circulation)' 통로(다리 역할)로 가장 적절한 혈관은 무엇인가?",
+                    options: [
+                        "앞대뇌동맥 (Anterior cerebral a.)",
+                        "중간대뇌동맥 (Middle cerebral a.)",
+                        "뒤대뇌동맥 (Posterior cerebral a.)",
+                        "앞교통동맥 (Anterior communicating a.)",
+                        "위소뇌동맥 (Superior cerebellar a.)"
+                    ],
+                    correctAnswerIndex: 3,
+                    explanation: "뇌동맥고리(Circle of Willis)의 폐쇄형 순환망(Closed-loop) 기전을 묻는 문제입니다. 한쪽 속목동맥(ICA)으로 피가 올라오지 못할 때, 반대쪽 정상 ICA에서 올라온 피가 양쪽 앞대뇌동맥(ACA)을 연결하는 앞교통동맥(Acom)을 타고 건너와 우측 뇌의 허혈을 막아주는 방어 기전이 작동한 것입니다."
+                }
+            ];
+
+            return (
+                <div className="max-w-6xl mx-auto p-4 md:p-8">
+                    {/* Header */}
+                    <header className="mb-8 text-center">
+                        <h1 className="text-3xl font-bold text-slate-800 mb-2 flex items-center justify-center gap-3">
+                            <Icon name="git-merge" size={32} className="text-indigo-600" />
+                            뇌동맥고리 (Circle of Willis)
+                        </h1>
+                        <p className="text-slate-600 text-lg">중간대뇌동맥(MCA)이 순환망에서 제외되는 혈역학적 기전 시각화</p>
+                        <p className="text-indigo-700 font-bold mt-2 tracking-wide">안산대학교 물리치료학과 심경섭 교수</p>
+                    </header>
+
+                    <div className="flex flex-col lg:flex-row gap-6 mb-12">
+                        {/* Left: SVG Simulator */}
+                        <div className="flex-1 bg-white rounded-2xl shadow-sm border border-slate-200 p-6 flex flex-col">
+                            <div className="flex justify-between items-center mb-4">
+                                <h2 className="font-bold text-slate-800 flex items-center gap-2">
+                                    <Icon name="play-circle" size={20} className="text-emerald-500" />
+                                    Hemodynamics (Top-down view)
+                                </h2>
+                                <button 
+                                    onClick={() => setIsFlowing(!isFlowing)}
+                                    className={`px-4 py-2 rounded-full text-sm font-bold transition-colors ${isFlowing ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}
+                                >
+                                    {isFlowing ? '순환 애니메이션 정지' : '순환 애니메이션 재생'}
+                                </button>
+                            </div>
+
+                            <div className="flex-1 relative bg-slate-900 rounded-xl overflow-hidden min-h-[450px] flex items-center justify-center">
+                                {/* SVG Map */}
+                                <svg width="100%" height="100%" viewBox="0 0 400 400" className="drop-shadow-lg">
+                                    
+                                    {/* Base Background Lines (Shadows) */}
+                                    {Object.entries(paths).map(([key, d]) => (
+                                        <path key={`bg-${key}`} d={d} fill="none" stroke="#1e293b" strokeWidth="12" strokeLinecap="round" strokeLinejoin="round" />
+                                    ))}
+
+                                    {/* Main Arteries (Base Color) */}
+                                    <g strokeWidth="6" fill="none" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d={paths.ACOM} stroke={data.ACOM.stroke} className="cursor-pointer" onClick={() => setActiveNode('ACOM')} />
+                                        <path d={paths.ACA_L} stroke={data.ACA.stroke} className="cursor-pointer" onClick={() => setActiveNode('ACA')} />
+                                        <path d={paths.ACA_R} stroke={data.ACA.stroke} className="cursor-pointer" onClick={() => setActiveNode('ACA')} />
+                                        <path d={paths.ICA_L} stroke={data.ICA.stroke} className="cursor-pointer" onClick={() => setActiveNode('ICA')} />
+                                        <path d={paths.ICA_R} stroke={data.ICA.stroke} className="cursor-pointer" onClick={() => setActiveNode('ICA')} />
+                                        <path d={paths.PCOM_L} stroke={data.PCOM.stroke} className="cursor-pointer" onClick={() => setActiveNode('PCOM')} />
+                                        <path d={paths.PCOM_R} stroke={data.PCOM.stroke} className="cursor-pointer" onClick={() => setActiveNode('PCOM')} />
+                                        <path d={paths.PCA_L} stroke={data.PCA.stroke} className="cursor-pointer" onClick={() => setActiveNode('PCA')} />
+                                        <path d={paths.PCA_R} stroke={data.PCA.stroke} className="cursor-pointer" onClick={() => setActiveNode('PCA')} />
+                                        <path d={paths.BASILAR} stroke="#64748b" />
+                                        
+                                        {/* MCA - Different Styling to show it leaves the circle */}
+                                        <path d={paths.MCA_L} stroke={data.MCA.stroke} className="cursor-pointer" onClick={() => setActiveNode('MCA')} />
+                                        <path d={paths.MCA_R} stroke={data.MCA.stroke} className="cursor-pointer" onClick={() => setActiveNode('MCA')} />
+                                    </g>
+
+                                    {/* Flow Animations */}
+                                    {isFlowing && (
+                                        <g strokeWidth="2" fill="none" stroke="#ffffff" className="opacity-70 pointer-events-none">
+                                            {/* Circulating Flow (Closed Loop) */}
+                                            <path d={paths.ACA_L} className="flow-loop" />
+                                            <path d={paths.ACA_R} className="flow-loop" />
+                                            <path d={paths.ACOM} className="flow-loop" />
+                                            <path d={paths.ICA_L} className="flow-loop" />
+                                            <path d={paths.ICA_R} className="flow-loop" />
+                                            <path d={paths.PCOM_L} className="flow-loop" />
+                                            <path d={paths.PCOM_R} className="flow-loop" />
+                                            <path d={paths.PCA_L} className="flow-loop" />
+                                            <path d={paths.PCA_R} className="flow-loop" />
+                                            <path d={paths.BASILAR} className="flow-loop" />
+                                            
+                                            {/* Terminal Flow (MCA) - Escaping the loop */}
+                                            <path d={paths.MCA_L} strokeWidth="3" stroke="#fca5a5" className="flow-outward" />
+                                            <path d={paths.MCA_R} strokeWidth="3" stroke="#fca5a5" className="flow-outward" />
+                                        </g>
+                                    )}
+
+                                    {/* Interactive Nodes (Junctions) */}
+                                    <circle cx="150" cy="160" r="6" fill="#facc15" className="cursor-pointer pulse-node" onClick={() => setActiveNode('ICA')} />
+                                    <circle cx="250" cy="160" r="6" fill="#facc15" className="cursor-pointer pulse-node" onClick={() => setActiveNode('ICA')} />
+                                    
+                                    {/* Text Labels on Map */}
+                                    <g fill="#94a3b8" fontSize="12" fontWeight="bold" className="pointer-events-none text-center">
+                                        <text x="200" y="85" textAnchor="middle">Acom</text>
+                                        <text x="130" y="125" textAnchor="middle">ACA</text>
+                                        <text x="270" y="125" textAnchor="middle">ACA</text>
+                                        <text x="150" y="220" textAnchor="middle">ICA</text>
+                                        <text x="250" y="220" textAnchor="middle">ICA</text>
+                                        <text x="125" y="210" textAnchor="middle">Pcom</text>
+                                        <text x="275" y="210" textAnchor="middle">Pcom</text>
+                                        <text x="150" y="270" textAnchor="middle">PCA</text>
+                                        <text x="250" y="270" textAnchor="middle">PCA</text>
+                                        <text x="200" y="350" textAnchor="middle">Basilar a.</text>
+                                        
+                                        {/* MCA Outward Labels */}
+                                        <text x="60" y="130" fill="#ef4444" textAnchor="middle">MCA (이탈)</text>
+                                        <text x="340" y="130" fill="#ef4444" textAnchor="middle">MCA (이탈)</text>
+                                    </g>
+                                </svg>
+                            </div>
+                            
+                            <div className="mt-4 text-center text-sm text-slate-500">
+                                💡 혈관을 클릭하여 상세 정보를 확인하세요. <span className="text-red-500 font-bold">MCA의 혈류 궤적</span>이 고리와 어떻게 다른지 관찰하십시오.
+                            </div>
+                        </div>
+
+                        {/* Right: Explanation & Clinical Correlation */}
+                        <div className="w-full lg:w-1/3 flex flex-col gap-4">
+                            {/* Navigation Buttons */}
+                            <div className="grid grid-cols-2 gap-2">
+                                {Object.keys(data).map(key => (
+                                    <button 
+                                        key={key}
+                                        onClick={() => setActiveNode(key)}
+                                        className={`py-2 px-3 rounded-lg text-sm font-bold transition-all border-2 ${activeNode === key ? `${data[key].bg} ${data[key].border} ${data[key].color} shadow-sm` : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'}`}
+                                    >
+                                        {data[key].name.split(' ')[0]}
+                                    </button>
+                                ))}
+                            </div>
+
+                            {/* Quiz Toggle Button */}
+                            <div className="mt-2 mb-2">
+                                <button
+                                    onClick={() => {
+                                        setIsQuizOpen(!isQuizOpen);
+                                        if (!isQuizOpen) {
+                                            setTimeout(() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }), 100);
+                                        }
+                                    }}
+                                    className={`w-full py-3 px-4 rounded-xl text-sm font-bold transition-all border-2 flex items-center justify-center gap-2 ${isQuizOpen ? 'bg-indigo-600 text-white border-indigo-600 shadow-md' : 'bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50'}`}
+                                >
+                                    <Icon name="clipboard-check" size={18} />
+                                    {isQuizOpen ? '확인 문제 닫기' : '확인 문제 풀기 (클릭)'}
+                                </button>
+                            </div>
+
+                            {/* Active Detail Card */}
+                            <div className={`flex-1 rounded-2xl p-6 border-l-8 ${active.bg} ${active.border} fade-in shadow-sm flex flex-col`}>
+                                <div className="mb-4">
+                                    <span className={`inline-block px-3 py-1 rounded-full text-xs font-bold mb-2 bg-white shadow-sm ${active.color}`}>
+                                        해부학적 역할: {active.role}
+                                    </span>
+                                    <h3 className={`text-2xl font-black ${active.color}`}>{active.name}</h3>
+                                </div>
+                                
+                                <div className="space-y-5 flex-1">
+                                    <div>
+                                        <h4 className="text-sm font-bold text-slate-500 mb-1 flex items-center gap-2">
+                                            <Icon name="book-open" size={16} /> 구조적 특징 (기전)
+                                        </h4>
+                                        <p className="text-slate-800 leading-relaxed font-medium">{active.desc}</p>
+                                    </div>
+                                    
+                                    <div className="h-px bg-slate-200/50"></div>
+                                    
+                                    <div>
+                                        <h4 className="text-sm font-bold text-slate-500 mb-1 flex items-center gap-2">
+                                            <Icon name="stethoscope" size={16} /> 물리치료 임상 소견
+                                        </h4>
+                                        <p className="text-slate-800 text-sm leading-relaxed bg-white/60 p-3 rounded-lg">{active.clinical}</p>
+                                    </div>
+                                </div>
+
+                                {/* MCA Specific Pedagogical Callout */}
+                                {active.id === 'MCA' && (
+                                    <div className="mt-6 bg-red-100/80 border border-red-200 rounded-xl p-4 fade-in">
+                                        <h4 className="font-bold text-red-800 text-sm flex items-center gap-2 mb-2">
+                                            <Icon name="info" size={16} /> 윌리스 고리에 해당되지 않는 이유
+                                        </h4>
+                                        <p className="text-red-900 text-[13px] leading-relaxed font-medium mb-3">
+                                            "여러분, 여기서 <strong>'순환(Circulation)'</strong>과 <strong>'관류(Perfusion)'</strong>의 차이를 명확히 구분해야 합니다. 중간대뇌동맥(MCA)은 피가 들어와 <strong>대뇌겉질(Cerebral cortex)</strong>에 산소를 공급한 뒤 정맥으로 빠져나가는 <strong>끝가지(Terminal branch)</strong>입니다. 한쪽 혈관이 폐색되었을 때 <strong>뇌동맥고리(Cerebral arterial circle)</strong>를 통한 곁순환(Collateral circulation)으로 피를 빌려올 수 없으므로, 임상에서 가장 치명적인 뇌경색을 유발하게 됩니다."
+                                        </p>
+                                        <div className="bg-white/60 p-2.5 rounded-lg border border-red-200/50">
+                                            <p className="text-red-800 text-[13px] font-bold flex items-start gap-1.5">
+                                                <span className="shrink-0 mt-0.5">💡</span>
+                                                <span>요약: MCA는 기능적으로 순환구조에 속하지 않아, 혈관 폐색시 곁순환의 보상작용이 발생하지 않음</span>
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Quiz Section - Conditionally Rendered */}
+                    {isQuizOpen && (
+                        <section className="fade-in pb-12">
+                            <h2 className="text-2xl font-bold text-slate-800 mb-6 flex items-center gap-2 border-t-2 border-slate-200 pt-8">
+                                <Icon name="clipboard-check" size={28} className="text-indigo-600" />
+                                확인 문제
+                            </h2>
+                            {quizQuestions.map((quiz) => (
+                                <QuizQuestion
+                                    key={quiz.id}
+                                    id={quiz.id}
+                                    question={quiz.question}
+                                    options={quiz.options}
+                                    correctAnswerIndex={quiz.correctAnswerIndex}
+                                    explanation={quiz.explanation}
+                                />
+                            ))}
+                        </section>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
